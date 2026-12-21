@@ -69,7 +69,7 @@ def prompt_wifi_connect(ssid: str, password: str) -> None:
     print()
 
 
-def download_with_bar(file_info: dict, dest_path: Path) -> str:
+def download_with_bar(file_info: dict, dest_path: Path, overwrite: bool = False) -> str:
     """core.download_file wrapped in a tqdm progress bar."""
     bar: tqdm | None = None
 
@@ -87,7 +87,9 @@ def download_with_bar(file_info: dict, dest_path: Path) -> str:
         bar.update(done - bar.n)
 
     try:
-        return core.download_file(file_info, dest_path, progress_cb=progress)
+        return core.download_file(
+            file_info, dest_path, progress_cb=progress, overwrite=overwrite
+        )
     finally:
         if bar is not None:
             bar.close()
@@ -231,9 +233,7 @@ def main() -> None:
         log.info("Keepalive started - GoPro will stay awake during transfer.")
         for f in files:
             dest = raw_dir / f["name"]
-            if args.all and dest.exists():
-                dest.unlink()
-            result = download_with_bar(f, dest)
+            result = download_with_bar(f, dest, overwrite=args.all)
             counts[result] += 1
             if result == "skipped":
                 log.info("  %s - already exists, skipping", f["name"])
