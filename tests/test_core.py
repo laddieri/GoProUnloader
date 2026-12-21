@@ -251,6 +251,39 @@ class DownloadTests(unittest.TestCase):
                 thumb = core.get_thumbnail(clip)
             self.assertEqual(thumb, jpeg_bytes)
 
+    def test_delete_file_with_siblings_skips_sidecars_on_primary_failure_and_scopes_dir(self):
+        clip = {"directory": "100GOPRO", "name": "GX010010.MP4", "kind": "video"}
+        lrv = {"directory": "100GOPRO", "name": "GL010010.LRV", "kind": "proxy"}
+        thm = {"directory": "100GOPRO", "name": "GX010010.THM", "kind": "thumb"}
+        other_dir_lrv = {"directory": "101GOPRO", "name": "GL010010.LRV", "kind": "proxy"}
+        all_files = [clip, lrv, thm, other_dir_lrv]
+
+        # Primary failure -> siblings must not be deleted.
+        calls = []
+        with mock.patch.object(core, "delete_file", side_effect=lambda f: calls.append(f["name"]) or False):
+            primary_ok, full_ok = core.delete_file_with_siblings(clip, all_files)
+        self.assertEqual((primary_ok, full_ok), (False, False))
+        self.assertEqual(calls, ["GX010010.MP4"])
+
+        # Primary succeeds, one sibling fails -> still attempts remaining sibling in same dir only.
+        calls.clear()
+
+        def partial_delete(f):
+            calls.append((f["directory"], f["name"]))
+            return f["name"] != "GL010010.LRV"
+
+        with mock.patch.object(core, "delete_file", side_effect=partial_delete):
+            primary_ok, full_ok = core.delete_file_with_siblings(clip, all_files)
+        self.assertEqual((primary_ok, full_ok), (True, False))
+        self.assertEqual(
+            calls,
+            [
+                ("100GOPRO", "GX010010.MP4"),
+                ("100GOPRO", "GL010010.LRV"),
+                ("100GOPRO", "GX010010.THM"),
+            ],
+        )
+
 
 class TranscodeTests(unittest.TestCase):
     def setUp(self):

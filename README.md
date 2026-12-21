@@ -94,13 +94,17 @@ python gopro_gui.py
 - Videos start pre-selected, photos don't. **All** / **None** select in bulk,
   and the header keeps a running count and total size of what you've picked.
 
-**Preview before downloading**
+**Preview & delete without copying**
 - Click a tile for a full-size preview frame in the sidebar; **Play preview**
   (or double-clicking the tile) streams the clip in an `ffplay` window
   *without downloading it*.
 - It streams the camera's low-res `.LRV` proxy when one exists, so preview
   starts in a second or two even for a multi-gigabyte clip. Clips with no
   proxy stream at full resolution and may buffer.
+- To discard unwanted clips without copying them to disk, click **Delete** in
+  the preview sidebar for the inspected file, or tick files and click
+  **Delete selected** in the footer. Both ask for confirmation first and remove
+  the clip's `.LRV`/`.THM` sidecars along with it.
 
 **Options** (all in the sidebar, applied when you hit Download)
 - **Copy files to** — pick any destination folder.

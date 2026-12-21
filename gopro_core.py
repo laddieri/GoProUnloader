@@ -1060,12 +1060,30 @@ def sibling_files(file_info: dict, all_files: list[dict]) -> list[dict]:
     clip = _clip_id(file_info["name"])
     if clip is None:
         return []
+    directory = file_info.get("directory")
     return [
         f for f in all_files
         if f is not file_info
         and f["kind"] in ("proxy", "thumb")
+        and f.get("directory") == directory
         and _clip_id(f["name"]) == clip
     ]
+
+
+def delete_file_with_siblings(
+    file_info: dict, all_files: list[dict]
+) -> tuple[bool, bool]:
+    """
+    Delete a media file from the camera along with its .LRV/.THM siblings.
+
+    Deletes the primary file first so a failed delete never removes only the
+    sidecars. Returns (primary_deleted, fully_deleted).
+    """
+    if not delete_file(file_info):
+        return False, False
+    siblings = sibling_files(file_info, all_files)
+    sibling_results = [delete_file(s) for s in siblings]
+    return True, all(sibling_results)
 
 
 # ---------------------------------------------------------------------------
