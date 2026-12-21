@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -180,6 +181,8 @@ def transcode_to_1080p(
     advances. Returns 'transcoded', 'skipped', or 'error' - a skip is a
     normal outcome and callers should not report it as a failure.
     """
+    _check_cancel(cancel_event)
+
     if dest.exists():
         log.info("  %s - 1080p copy already exists, skipping", src.name)
         return "skipped"
@@ -193,9 +196,31 @@ def transcode_to_1080p(
         return "skipped"
 
     duration = get_video_duration(src)
+    _check_cancel(cancel_event)
     log.info("  %s - transcoding %dp -> 1080p...", src.name, height)
 
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Keep dest's extension so FFmpeg infers the MP4 muxer (+faststart).
+    tmp_dest = dest.with_name(f".{dest.stem}.part{dest.suffix}")
+    stderr_lines: deque[str] = deque(maxlen=25)
+
+    def _drain_stderr(pipe) -> None:
+        try:
+            for raw_line in pipe:
+                stripped = raw_line.strip()
+                if stripped:
+                    stderr_lines.append(stripped)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
     process = None
+    stderr_thread = None
+    completed = False
     try:
         process = subprocess.Popen(
             [
@@ -210,20 +235,27 @@ def transcode_to_1080p(
                 "-movflags", "+faststart",
                 "-progress", "pipe:1",
                 "-nostats",
-                str(dest),
+                str(tmp_dest),
             ],
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             **_no_window_kwargs(),
         )
+        stderr_thread = threading.Thread(
+            target=_drain_stderr, args=(process.stderr,), daemon=True
+        )
+        stderr_thread.start()
 
         for line in process.stdout:
             if cancel_event is not None and cancel_event.is_set():
                 process.terminate()
-                process.wait(timeout=10)
-                if dest.exists():
-                    dest.unlink()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
                 raise Cancelled()
             if line.startswith("out_time_ms=") and progress_cb is not None:
                 try:
@@ -233,14 +265,21 @@ def transcode_to_1080p(
                 progress_cb(seconds, duration)
 
         process.wait()
-        if process.returncode == 0:
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2)
+
+        if process.returncode == 0 and tmp_dest.exists() and tmp_dest.stat().st_size > 0:
+            tmp_dest.replace(dest)
+            completed = True
             size_mb = dest.stat().st_size / (1024 * 1024)
             log.info("  %s - 1080p copy saved (%.1f MB)", src.name, size_mb)
             return "transcoded"
 
-        log.error("  %s - transcode failed", src.name)
-        if dest.exists():
-            dest.unlink()
+        detail = " | ".join(list(stderr_lines)[-3:])
+        if detail:
+            log.error("  %s - transcode failed: %s", src.name, detail)
+        else:
+            log.error("  %s - transcode failed (exit code %s)", src.name, process.returncode)
         return "error"
 
     except Cancelled:
@@ -250,7 +289,15 @@ def transcode_to_1080p(
         return "error"
     finally:
         if process is not None and process.stdout is not None:
-            process.stdout.close()
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+        if not completed:
+            try:
+                tmp_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def launch_preview(url: str, title: str) -> subprocess.Popen:
@@ -281,9 +328,30 @@ def launch_preview(url: str, title: str) -> subprocess.Popen:
 # BLE helpers
 # ---------------------------------------------------------------------------
 
+async def _await_cancellable(coro, cancel_event: threading.Event | None):
+    """Await coro, cancelling the task promptly if cancel_event is set."""
+    if cancel_event is None:
+        return await coro
+    _check_cancel(cancel_event)
+    task = asyncio.create_task(coro)
+    while not task.done():
+        if cancel_event.is_set():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+            raise Cancelled()
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        if done:
+            break
+    return task.result()
+
+
 async def ble_enable_wifi(
     address: str | None = None,
     status_cb=None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str | None, str | None]:
     """
     Scan for a GoPro via BLE (or connect to a known address), read its Wi-Fi
@@ -291,7 +359,7 @@ async def ble_enable_wifi(
     and return (ssid, password).
 
     status_cb(message) receives human-readable progress, so a GUI can show
-    what stage the handshake is at.
+    what stage the handshake is at. Raises Cancelled if cancel_event is set.
     """
     from bleak import BleakScanner, BleakClient
 
@@ -300,15 +368,19 @@ async def ble_enable_wifi(
         if status_cb is not None:
             status_cb(msg)
 
+    _check_cancel(cancel_event)
     gopro_address = address
 
     if gopro_address is None:
         say("Scanning for GoPro via Bluetooth LE...")
         say("  (Camera can be off - BLE will wake it up automatically)")
         for attempt in range(4):
+            _check_cancel(cancel_event)
             if attempt > 0:
                 say(f"  Not found yet, retrying scan ({attempt + 1}/4)...")
-            devices = await BleakScanner.discover(timeout=8)
+            devices = await _await_cancellable(
+                BleakScanner.discover(timeout=8), cancel_event
+            )
             for d in devices:
                 if (d.name or "").startswith("GoPro"):
                     gopro_address = d.address
@@ -324,6 +396,7 @@ async def ble_enable_wifi(
         log.error("  - Make sure it has been paired with this PC via Bluetooth settings")
         return None, None
 
+    _check_cancel(cancel_event)
     say(f"  Connecting to {gopro_address}... (GoPro will power on if asleep)")
 
     response_event = asyncio.Event()
@@ -342,21 +415,36 @@ async def ble_enable_wifi(
 
     async with BleakClient(gopro_address, **ble_kwargs) as client:
         say("  Connected. Reading Wi-Fi credentials...")
-        await asyncio.sleep(1.5)  # Let connection stabilise
+        await _await_cancellable(asyncio.sleep(1.5), cancel_event)  # Let connection stabilise
 
-        ssid     = (await client.read_gatt_char(WIFI_AP_SSID_UUID)).decode("utf-8")
-        password = (await client.read_gatt_char(WIFI_AP_PASSWORD_UUID)).decode("utf-8")
+        ssid = (
+            await _await_cancellable(
+                client.read_gatt_char(WIFI_AP_SSID_UUID), cancel_event
+            )
+        ).decode("utf-8")
+        password = (
+            await _await_cancellable(
+                client.read_gatt_char(WIFI_AP_PASSWORD_UUID), cancel_event
+            )
+        ).decode("utf-8")
 
         log.info("  GoPro Wi-Fi SSID    : %s", ssid)
         log.info("  GoPro Wi-Fi Password: %s", password)
 
-        await client.start_notify(CMD_RSP_UUID, notification_handler)
+        await _await_cancellable(
+            client.start_notify(CMD_RSP_UUID, notification_handler), cancel_event
+        )
         say("  Sending Wi-Fi enable command...")
         response_event.clear()
-        await client.write_gatt_char(CMD_REQ_UUID, ENABLE_WIFI_CMD, response=True)
+        await _await_cancellable(
+            client.write_gatt_char(CMD_REQ_UUID, ENABLE_WIFI_CMD, response=True),
+            cancel_event,
+        )
 
         try:
-            await asyncio.wait_for(response_event.wait(), timeout=5.0)
+            await _await_cancellable(
+                asyncio.wait_for(response_event.wait(), timeout=5.0), cancel_event
+            )
         except asyncio.TimeoutError:
             log.warning("  No BLE response received (Wi-Fi may still be enabled)")
 
@@ -415,7 +503,11 @@ def wait_until_reachable(
             return False
         if poll_cb is not None:
             poll_cb()
-        time.sleep(0.5)
+        if cancel_event is not None:
+            if cancel_event.wait(0.5):
+                return False
+        else:
+            time.sleep(0.5)
 
 
 def check_gopro_connection(retries: int = 5) -> bool:
@@ -466,17 +558,19 @@ class KeepAlive:
     def start(self) -> None:
         if self.running:
             return
-        self._stop.clear()
+        # Allocate a fresh event so a previously stopped thread winding down
+        # can never see its own stop flag cleared.
+        self._stop = threading.Event()
         self._thread = threading.Thread(
             target=keepalive_worker, args=(self._stop,), daemon=True
         )
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, wait: bool = True) -> None:
         self._stop.set()
-        if self._thread is not None:
+        if wait and self._thread is not None:
             self._thread.join(timeout=5)
-            self._thread = None
+        self._thread = None
 
     def __enter__(self) -> "KeepAlive":
         self.start()
@@ -599,6 +693,17 @@ def _looks_like_jpeg(data: bytes | None) -> bool:
     return bool(data) and data[:2] == b"\xff\xd8"
 
 
+_fetch_local = threading.local()
+
+
+def _set_last_fetch_error(message: str) -> None:
+    _fetch_local.last_error = message
+
+
+def _get_last_fetch_error() -> str:
+    return getattr(_fetch_local, "last_error", "")
+
+
 def _fetch_jpeg(url: str, attempts: int = 2) -> bytes | None:
     """
     GET a JPEG from the camera, retrying once.
@@ -622,11 +727,8 @@ def _fetch_jpeg(url: str, attempts: int = 2) -> bytes | None:
         if attempt + 1 < attempts:
             time.sleep(0.4)
     log.debug("  thumbnail source failed (%s): %s", url, last)
-    _fetch_jpeg.last_error = last
+    _set_last_fetch_error(last)
     return None
-
-
-_fetch_jpeg.last_error = ""
 
 
 def jpeg_to_png(data: bytes, max_w: int, max_h: int) -> bytes | None:
@@ -666,6 +768,7 @@ def grab_frame(url: str, width: int = 320) -> bytes | None:
     seeking a full-resolution clip would drag the whole file down the wire.
     """
     if find_ffmpeg_tool("ffmpeg") is None:
+        _set_last_fetch_error("ffmpeg not found")
         return None
     try:
         result = subprocess.run(
@@ -681,19 +784,20 @@ def grab_frame(url: str, width: int = 320) -> bytes | None:
         )
         if result.returncode == 0 and _looks_like_jpeg(result.stdout):
             return result.stdout
-        _fetch_jpeg.last_error = (
+        _set_last_fetch_error(
             result.stderr.decode("utf-8", "replace").strip()[:80] or "ffmpeg failed"
         )
     except subprocess.TimeoutExpired:
-        _fetch_jpeg.last_error = "ffmpeg timed out"
+        _set_last_fetch_error("ffmpeg timed out")
     except Exception as e:
-        _fetch_jpeg.last_error = f"{type(e).__name__}: {e}"
+        _set_last_fetch_error(f"{type(e).__name__}: {e}")
     return None
 
 
 # Which thumbnail sources this camera actually honours. Learned from the first
 # few files so a card full of clips doesn't re-try dead endpoints every time.
 _GIVE_UP_AFTER = 3
+_thumb_state_lock = threading.Lock()
 _source_failures: dict[str, int] = {}
 # Preference is tracked per size: the small grid thumbnail and the large
 # screennail come from different endpoints, so one must not reorder the other.
@@ -702,17 +806,19 @@ _preferred_source: dict[bool, str | None] = {False: None, True: None}
 
 def reset_thumbnail_strategy() -> None:
     """Forget what we learned - call when reconnecting to a camera."""
-    _source_failures.clear()
-    _preferred_source[False] = None
-    _preferred_source[True] = None
+    with _thumb_state_lock:
+        _source_failures.clear()
+        _preferred_source[False] = None
+        _preferred_source[True] = None
 
 
 def _order_sources(sources: list, large: bool) -> list:
     """Put the last known-good source first and drop consistently dead ones."""
-    live = [s for s in sources if _source_failures.get(s[0], 0) < _GIVE_UP_AFTER]
-    if not live:                      # everything failed before; try anyway
-        live = sources
-    preferred = _preferred_source[large]
+    with _thumb_state_lock:
+        live = [s for s in sources if _source_failures.get(s[0], 0) < _GIVE_UP_AFTER]
+        if not live:                      # everything failed before; try anyway
+            live = list(sources)
+        preferred = _preferred_source[large]
     if preferred:
         live.sort(key=lambda s: s[0] != preferred)
     return live
@@ -758,18 +864,22 @@ def get_thumbnail(file_info: dict, large: bool = False) -> bytes | None:
     for label, fetch in _order_sources(sources, large):
         data = fetch()
         if data is not None:
-            if label != _preferred_source[large]:
+            with _thumb_state_lock:
+                switched = label != _preferred_source[large]
+                _preferred_source[large] = label
+                _source_failures[label] = 0
+            if switched:
                 log.info("  Using the %s for %s.", label,
                          "previews" if large else "thumbnails")
-                _preferred_source[large] = label
-            _source_failures[label] = 0
             return data
-        failures.append(f"{label}: {_fetch_jpeg.last_error}")
-        seen = _source_failures.get(label, 0) + 1
-        _source_failures[label] = seen
+        err = _get_last_fetch_error()
+        failures.append(f"{label}: {err}")
+        with _thumb_state_lock:
+            seen = _source_failures.get(label, 0) + 1
+            _source_failures[label] = seen
         if seen == _GIVE_UP_AFTER:
             log.warning("  Giving up on the %s (failed %d times: %s).",
-                        label, seen, _fetch_jpeg.last_error)
+                        label, seen, err)
 
     log.warning("No thumbnail for %s. Tried %s.", file_info["name"],
                 "; ".join(failures))
@@ -788,49 +898,132 @@ def preview_url(file_info: dict) -> str:
 # Transfer
 # ---------------------------------------------------------------------------
 
+def get_free_disk_bytes(path: Path) -> int | None:
+    """Free bytes on the filesystem containing path, or None if unavailable."""
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def estimate_required_bytes(
+    files: list[dict],
+    raw_dir: Path,
+    *,
+    skip_existing: bool = True,
+    transcode: bool = False,
+    keep_raw: bool = False,
+) -> int:
+    """
+    Conservative estimate of free bytes needed for a transfer run.
+
+    Accounts for files that will actually be downloaded (excluding already
+    complete local copies when skip_existing is True) plus working space for
+    1080p transcoding when enabled.
+    """
+    download_bytes = 0
+    video_bytes = 0
+    max_video_bytes = 0
+    for f in files:
+        size = max(0, int(f.get("size") or 0))
+        dest = raw_dir / f["name"]
+        if skip_existing and size > 0 and dest.exists():
+            try:
+                if dest.stat().st_size == size:
+                    continue
+            except OSError:
+                pass
+        download_bytes += size
+        if f.get("kind") == "video":
+            video_bytes += size
+            if size > max_video_bytes:
+                max_video_bytes = size
+
+    if not transcode or video_bytes == 0:
+        return download_bytes
+    # When keeping originals, raw + transcoded coexist; when deleting originals
+    # after each clip, peak extra space is bounded by the largest single clip.
+    extra = video_bytes if keep_raw else max_video_bytes
+    return download_bytes + extra
+
+
 def download_file(
     file_info: dict,
     dest_path: Path,
     progress_cb=None,
     cancel_event: threading.Event | None = None,
+    overwrite: bool = False,
 ) -> str:
     """
-    Download a single file.
+    Download a single file atomically via a `.part` file and verify byte count.
+
+    When overwrite is False (default), returns 'skipped' if dest_path already
+    exists with the expected size. When overwrite is True, streams into the
+    `.part` file and replaces dest_path only after a complete, verified fetch.
 
     progress_cb(bytes_done, total_bytes) is called as data arrives.
     Returns 'downloaded', 'skipped', or 'error'.
     """
-    expected_size = file_info["size"]
+    expected_size = int(file_info.get("size") or 0)
 
-    if dest_path.exists() and dest_path.stat().st_size == expected_size:
+    if (
+        not overwrite
+        and expected_size > 0
+        and dest_path.exists()
+        and dest_path.stat().st_size == expected_size
+    ):
         return "skipped"
 
+    part_path = dest_path.with_name(dest_path.name + ".part")
+    completed = False
     try:
         _check_cancel(cancel_event)
         with requests.get(file_info["url"], stream=True, timeout=HTTP_TIMEOUT) as r:
             r.raise_for_status()
-            total = int(r.headers.get("content-length", expected_size))
+            raw_cl = r.headers.get("content-length")
+            header_len = int(raw_cl) if raw_cl and raw_cl.isdigit() else 0
+            total = header_len or expected_size
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             done = 0
             if progress_cb is not None:
                 progress_cb(0, total)
-            with open(dest_path, "wb") as fh:
+            with open(part_path, "wb") as fh:
                 for chunk in r.iter_content(chunk_size=DOWNLOAD_CHUNK):
                     _check_cancel(cancel_event)
+                    if not chunk:
+                        continue
                     fh.write(chunk)
                     done += len(chunk)
                     if progress_cb is not None:
                         progress_cb(done, total)
+
+        if expected_size > 0 and done != expected_size:
+            log.error(
+                "  Incomplete download for %s: got %d of %d bytes",
+                file_info["name"], done, expected_size,
+            )
+            return "error"
+        if header_len > 0 and done != header_len:
+            log.error(
+                "  Truncated HTTP stream for %s: got %d of %d bytes",
+                file_info["name"], done, header_len,
+            )
+            return "error"
+
+        part_path.replace(dest_path)
+        completed = True
         return "downloaded"
     except Cancelled:
-        if dest_path.exists():
-            dest_path.unlink()
         raise
     except Exception as e:
         log.error("  Error downloading %s: %s", file_info["name"], e)
-        if dest_path.exists():
-            dest_path.unlink()
         return "error"
+    finally:
+        if not completed:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def delete_file(file_info: dict) -> bool:

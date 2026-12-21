@@ -177,6 +177,15 @@ class GoProApp:
         # thumbnails that never load.
         self._thumb_pool = ThreadPoolExecutor(max_workers=1)
         self._cancel     = threading.Event()
+        self._closing    = threading.Event()
+        # Cleared while downloads/deletes are active so queued thumbnails don't
+        # compete with transfer traffic on the camera's single-threaded server.
+        self._thumbs_allowed = threading.Event()
+        self._thumbs_allowed.set()
+        self._grid_generation   = 0
+        self._detail_generation = 0
+        self._save_settings_after_id: str | None = None
+        self._status_revert_after_id: str | None = None
         self._busy       = False
         self._keepalive  = core.KeepAlive()
         self._preview_procs: list[subprocess.Popen] = []
@@ -514,11 +523,24 @@ class GoProApp:
     def _ble_worker(self) -> None:
         try:
             ssid, password = asyncio.run(
-                core.ble_enable_wifi(status_cb=lambda m: self._post(self._set_status, m.strip()))
+                core.ble_enable_wifi(
+                    status_cb=lambda m: self._post(self._set_status, m.strip()),
+                    cancel_event=self._cancel,
+                )
             )
+        except core.Cancelled:
+            log.warning("Bluetooth wake stopped.")
+            self._post(self._set_status, "Stopped")
+            self._post(self._set_busy, False)
+            return
         except Exception as e:
             log.error("Bluetooth wake failed: %s", e)
             self._post(self._set_status, "Bluetooth wake failed")
+            self._post(self._set_busy, False)
+            return
+
+        if self._cancel.is_set():
+            self._post(self._set_status, "Stopped")
             self._post(self._set_busy, False)
             return
 
@@ -530,7 +552,7 @@ class GoProApp:
         self.ssid, self.password = ssid, password
         self._post(self._show_wifi_banner, ssid, password)
         self._post(self._set_status, f"Waiting for Wi-Fi: {ssid}")
-        if self._auto_join_enabled:
+        if self._auto_join_enabled and not self._cancel.is_set():
             log.info("Joining %s automatically...", ssid)
             self._auto_join_worker(ssid, password)
         self._run_worker(self._wait_for_wifi_worker)
@@ -538,7 +560,11 @@ class GoProApp:
     def _wait_for_wifi_worker(self) -> None:
         ok = core.wait_until_reachable(timeout=180, cancel_event=self._cancel)
         if not ok:
-            self._post(self._set_status, "Timed out waiting for Wi-Fi")
+            if self._cancel.is_set():
+                self._post(self._hide_wifi_banner)
+                self._post(self._set_status, "Stopped")
+            else:
+                self._post(self._set_status, "Timed out waiting for Wi-Fi")
             self._post(self._set_busy, False)
             return
         self._post(self._hide_wifi_banner)
@@ -554,9 +580,12 @@ class GoProApp:
 
     def _wifi_only_worker(self) -> None:
         if not core.wait_until_reachable(timeout=10, cancel_event=self._cancel):
-            log.error("Cannot reach the GoPro at 10.5.5.9.")
-            log.error("  Connect this PC's Wi-Fi to the camera's hotspot first.")
-            self._post(self._set_status, "Camera not reachable")
+            if self._cancel.is_set():
+                self._post(self._set_status, "Stopped")
+            else:
+                log.error("Cannot reach the GoPro at 10.5.5.9.")
+                log.error("  Connect this PC's Wi-Fi to the camera's hotspot first.")
+                self._post(self._set_status, "Camera not reachable")
             self._post(self._set_busy, False)
             return
         self._on_connected()
@@ -590,7 +619,24 @@ class GoProApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(self.password)
-        self._set_status("Password copied to clipboard")
+        notice = "Password copied to clipboard"
+        current = self.status_text.get()
+        if current != notice:
+            self._status_before_copy = current
+        if self._status_revert_after_id is not None:
+            try:
+                self.root.after_cancel(self._status_revert_after_id)
+            except tk.TclError:
+                pass
+        self._set_status(notice)
+        restore = getattr(self, "_status_before_copy", "")
+
+        def _revert() -> None:
+            self._status_revert_after_id = None
+            if self.status_text.get() == notice and restore:
+                self._set_status(restore)
+
+        self._status_revert_after_id = self.root.after(2500, _revert)
 
     def auto_join_wifi(self) -> None:
         if not (self.ssid and self.password):
@@ -616,19 +662,25 @@ class GoProApp:
 
     def _load_media(self) -> None:
         """Fetch the media list and rebuild the grid. Runs on a worker thread."""
-        self._post(self._set_status, "Reading the card...")
-        files = core.get_media_list(include_proxies=True)
-        visible = [f for f in files if f["kind"] in ("video", "photo")]
-        self.files = files
-        self._post(self._rebuild_grid, visible)
-        self._post(self._set_status, self._conn_label)
-        self._post(self._set_busy, False)
-        if visible:
-            log.info("Found %d file(s) on the camera.", len(visible))
-        else:
-            log.info("No media on the camera.")
+        try:
+            self._post(self._set_status, "Reading the card...")
+            files = core.get_media_list(include_proxies=True)
+            visible = [f for f in files if f["kind"] in ("video", "photo")]
+            self._post(self._rebuild_grid, files, visible)
+            self._post(self._set_status, self._conn_label)
+            if visible:
+                log.info("Found %d file(s) on the camera.", len(visible))
+            else:
+                log.info("No media on the camera.")
+        finally:
+            self._post(self._set_busy, False)
 
-    def _rebuild_grid(self, visible: list[dict]) -> None:
+    def _rebuild_grid(self, all_files: list[dict], visible: list[dict]) -> None:
+        self.files = all_files
+        self._grid_generation += 1
+        self._detail_generation += 1
+        gen = self._grid_generation
+
         for card in self.cards:
             card.destroy()
         self.cards.clear()
@@ -643,19 +695,39 @@ class GoProApp:
         for f in visible:
             card = MediaCard(self.grid_frame, f, self)
             self.cards.append(card)
-            self._thumb_pool.submit(self._fetch_thumb, card, f)
+            self._thumb_pool.submit(self._fetch_thumb, card, f, gen)
 
         self._relayout_grid()
         self.update_selection_summary()
-        self.btn_download.configure(state="normal")
-        self.btn_refresh.configure(state="normal")
 
-    def _fetch_thumb(self, card: MediaCard, file_info: dict) -> None:
+    def _wait_for_thumb_slot(
+        self, grid_gen: int, detail_gen: int | None = None
+    ) -> bool:
+        """
+        Pause thumbnail traffic while a transfer is using the camera HTTP server.
+        Returns False if the app is closing or this request has been superseded.
+        """
+        while not self._thumbs_allowed.wait(timeout=0.2):
+            if self._closing.is_set() or grid_gen != self._grid_generation:
+                return False
+            if detail_gen is not None and detail_gen != self._detail_generation:
+                return False
+        if self._closing.is_set() or grid_gen != self._grid_generation:
+            return False
+        if detail_gen is not None and detail_gen != self._detail_generation:
+            return False
+        return True
+
+    def _fetch_thumb(self, card: MediaCard, file_info: dict, grid_gen: int) -> None:
+        if not self._wait_for_thumb_slot(grid_gen):
+            return
         data = core.get_thumbnail(file_info)
-        self._post(self._apply_thumb, card, data)
+        if self._closing.is_set() or grid_gen != self._grid_generation:
+            return
+        self._post(self._apply_thumb, card, data, grid_gen)
 
-    def _apply_thumb(self, card: MediaCard, data: bytes | None) -> None:
-        if card.winfo_exists():
+    def _apply_thumb(self, card: MediaCard, data: bytes | None, grid_gen: int) -> None:
+        if grid_gen == self._grid_generation and card.winfo_exists():
             card.set_thumbnail(data)
 
     def _relayout_grid(self) -> None:
@@ -693,6 +765,10 @@ class GoProApp:
 
     def show_details(self, file_info: dict) -> None:
         self.current = file_info
+        self._detail_generation += 1
+        grid_gen = self._grid_generation
+        detail_gen = self._detail_generation
+
         self.detail_name.configure(text=file_info["name"])
         meta = [core.human_size(file_info["size"])]
         if file_info["kind"] == "video":
@@ -711,14 +787,28 @@ class GoProApp:
         else:
             self.detail_photo = None
             self.detail_thumb.configure(text="loading...", image="")
-        self._thumb_pool.submit(self._fetch_detail_thumb, file_info)
+        self._thumb_pool.submit(
+            self._fetch_detail_thumb, file_info, grid_gen, detail_gen
+        )
 
-    def _fetch_detail_thumb(self, file_info: dict) -> None:
+    def _fetch_detail_thumb(
+        self, file_info: dict, grid_gen: int, detail_gen: int
+    ) -> None:
+        if not self._wait_for_thumb_slot(grid_gen, detail_gen):
+            return
         data = core.get_thumbnail(file_info, large=True)
-        self._post(self._apply_detail_thumb, file_info, data)
+        if (
+            self._closing.is_set()
+            or grid_gen != self._grid_generation
+            or detail_gen != self._detail_generation
+        ):
+            return
+        self._post(self._apply_detail_thumb, file_info, data, detail_gen)
 
-    def _apply_detail_thumb(self, file_info: dict, data: bytes | None) -> None:
-        if getattr(self, "current", None) is not file_info:
+    def _apply_detail_thumb(
+        self, file_info: dict, data: bytes | None, detail_gen: int
+    ) -> None:
+        if detail_gen != self._detail_generation or getattr(self, "current", None) is not file_info:
             return  # selection moved on while we were fetching
         if data is None:
             # Leave whatever the grid thumbnail already put there.
@@ -745,8 +835,12 @@ class GoProApp:
         """Stream the clip from the camera in an ffplay window - no download."""
         if file_info["kind"] != "video":
             return
+        self._run_worker(self._preview_worker, file_info)
+
+    def _preview_worker(self, file_info: dict) -> None:
         if not core.is_reachable():
-            messagebox.showwarning(
+            self._post(
+                messagebox.showwarning,
                 "Camera not connected",
                 "The camera isn't reachable, so there's nothing to stream.",
             )
@@ -756,14 +850,21 @@ class GoProApp:
         try:
             proc = core.launch_preview(url, f"Preview - {file_info['name']}")
         except RuntimeError as e:
-            messagebox.showerror("Preview unavailable", str(e))
+            self._post(messagebox.showerror, "Preview unavailable", str(e))
             return
-        self._preview_procs = [p for p in self._preview_procs if p.poll() is None]
-        self._preview_procs.append(proc)
+        self._post(self._register_preview_proc, proc)
         log.info(
             "Previewing %s (%s)", file_info["name"],
             "low-res proxy" if proxy else "full resolution - may buffer",
         )
+
+    def _register_preview_proc(self, proc: subprocess.Popen) -> None:
+        if self._closing.is_set():
+            if proc.poll() is None:
+                proc.terminate()
+            return
+        self._preview_procs = [p for p in self._preview_procs if p.poll() is None]
+        self._preview_procs.append(proc)
 
     # -- options ----------------------------------------------------------
 
@@ -785,12 +886,31 @@ class GoProApp:
         }
 
     def _watch_settings(self) -> None:
-        """Save preferences whenever one of them changes."""
-        for var in (self.output_dir, self.opt_transcode, self.opt_delete,
+        """Save preferences whenever one of them changes (debounced for typing)."""
+        self.output_dir.trace_add(
+            "write", lambda *_: self._schedule_save_settings(delay_ms=400)
+        )
+        for var in (self.opt_transcode, self.opt_delete,
                     self.opt_keep_raw, self.opt_skip_existing, self.opt_auto_join):
-            var.trace_add("write", lambda *_: self.save_settings())
+            var.trace_add(
+                "write", lambda *_: self._schedule_save_settings(delay_ms=50)
+            )
+
+    def _schedule_save_settings(self, delay_ms: int = 400) -> None:
+        if self._save_settings_after_id is not None:
+            try:
+                self.root.after_cancel(self._save_settings_after_id)
+            except tk.TclError:
+                pass
+        self._save_settings_after_id = self.root.after(delay_ms, self.save_settings)
 
     def save_settings(self) -> None:
+        if self._save_settings_after_id is not None:
+            try:
+                self.root.after_cancel(self._save_settings_after_id)
+            except tk.TclError:
+                pass
+            self._save_settings_after_id = None
         gopro_settings.save(self._settings_values())
 
     def _snapshot_options(self) -> dict:
@@ -842,6 +962,23 @@ class GoProApp:
                 messagebox.showerror("FFmpeg missing", str(e))
                 return
 
+        needed = core.estimate_required_bytes(
+            chosen,
+            out_root / "raw",
+            skip_existing=opts["skip_existing"],
+            transcode=opts["transcode"],
+            keep_raw=opts["keep_raw"],
+        )
+        free = core.get_free_disk_bytes(out_root)
+        if free is not None and needed > 0 and free < needed:
+            if not messagebox.askyesno(
+                "Low disk space",
+                f"Estimated space needed: {core.human_size(needed)}\n"
+                f"Available on destination: {core.human_size(free)}\n\n"
+                "The transfer may run out of disk space. Continue anyway?",
+            ):
+                return
+
         if opts["delete"]:
             if not messagebox.askyesno(
                 "Delete from camera?",
@@ -852,11 +989,13 @@ class GoProApp:
                 return
 
         self._cancel.clear()
+        self._thumbs_allowed.clear()
         self._set_busy(True)
-        self._run_worker(self._transfer_worker, chosen, out_root, opts)
+        all_files = list(self.files)
+        self._run_worker(self._transfer_worker, chosen, all_files, out_root, opts)
 
-    def _transfer_worker(self, chosen: list[dict], out_root: Path,
-                         opts: dict) -> None:
+    def _transfer_worker(self, chosen: list[dict], all_files: list[dict],
+                         out_root: Path, opts: dict) -> None:
         raw_dir        = out_root / "raw"
         transcoded_dir = out_root / "transcoded"
         raw_dir.mkdir(parents=True, exist_ok=True)
@@ -873,8 +1012,6 @@ class GoProApp:
                 if self._cancel.is_set():
                     break
                 dest = raw_dir / f["name"]
-                if not opts["skip_existing"] and dest.exists():
-                    dest.unlink()
 
                 label = f"{index + 1}/{total}  {f['name']}"
 
@@ -888,8 +1025,11 @@ class GoProApp:
                         f" / {core.human_size(bytes_total)}",
                     )
 
-                result = core.download_file(f, dest, progress_cb=progress,
-                                            cancel_event=self._cancel)
+                result = core.download_file(
+                    f, dest, progress_cb=progress,
+                    cancel_event=self._cancel,
+                    overwrite=not opts["skip_existing"],
+                )
                 counts[result] += 1
                 if result == "downloaded":
                     done.append((f, dest))
@@ -901,7 +1041,9 @@ class GoProApp:
             if opts["delete"] and done and not self._cancel.is_set():
                 self._post(self._set_progress, 1.0, "Deleting from camera...")
                 for f, _ in done:
-                    targets = [f] + core.sibling_files(f, self.files)
+                    if self._cancel.is_set():
+                        break
+                    targets = [f] + core.sibling_files(f, all_files)
                     if all(core.delete_file(t) for t in targets):
                         log.info("Deleted %s from the camera", f["name"])
                     else:
@@ -955,9 +1097,16 @@ class GoProApp:
             log.exception("Transfer failed: %s", e)
             self._post(self._set_progress, 0, "Failed")
         finally:
-            self._post(self._set_busy, False)
-            if done and opts["delete"]:
-                self._run_worker(self._load_media)
+            if done and opts["delete"] and not self._closing.is_set():
+                try:
+                    self._load_media()
+                finally:
+                    # Unblock thumbnails only after _rebuild_grid has bumped
+                    # _grid_generation on the UI thread, so stale tasks skip.
+                    self._post(self._thumbs_allowed.set)
+            else:
+                self._thumbs_allowed.set()
+                self._post(self._set_busy, False)
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -970,13 +1119,15 @@ class GoProApp:
             "Still working", "A transfer is running. Quit anyway?"
         ):
             return
-        self.save_settings()
+        self._closing.set()
         self._cancel.set()
+        self._thumbs_allowed.set()
+        self.save_settings()
         for proc in self._preview_procs:
             if proc.poll() is None:
                 proc.terminate()
-        self._keepalive.stop()
-        self._thumb_pool.shutdown(wait=False)
+        self._keepalive.stop(wait=False)
+        self._thumb_pool.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 
 
