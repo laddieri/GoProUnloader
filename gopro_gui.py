@@ -254,6 +254,12 @@ class GoProApp:
         style.map("Card.TCheckbutton", background=[("active", BG_CARD)])
         style.configure("Small.TButton", font=("Segoe UI", 8), padding=2)
         style.configure("Accent.TButton", font=("Segoe UI", 9, "bold"), padding=6)
+        style.configure("Danger.TButton", font=("Segoe UI", 9, "bold"), padding=6,
+                        foreground="#b91c1c")
+        style.map("Danger.TButton", foreground=[("disabled", "#7a7a82")])
+        style.configure("SmallDanger.TButton", font=("Segoe UI", 8, "bold"), padding=4,
+                        foreground="#b91c1c")
+        style.map("SmallDanger.TButton", foreground=[("disabled", "#7a7a82")])
         style.configure("TEntry", fieldbackground=BG_CARD, foreground=FG,
                         insertcolor=FG, bordercolor=BG_CARD)
         style.configure("TProgressbar", background=ACCENT, troughcolor=BG_CARD,
@@ -366,10 +372,18 @@ class GoProApp:
         self.detail_meta = ttk.Label(side, text="", style="Dim.TLabel",
                                      wraplength=260, justify="left")
         self.detail_meta.pack(anchor="w", pady=(0, 6))
+        preview_actions = ttk.Frame(side, style="Panel.TFrame")
+        preview_actions.pack(fill="x")
         self.btn_preview = ttk.Button(
-            side, text="Play preview", state="disabled", command=self.preview_current,
+            preview_actions, text="Play preview", state="disabled",
+            command=self.preview_current,
         )
-        self.btn_preview.pack(fill="x")
+        self.btn_preview.pack(side="left", fill="x", expand=True)
+        self.btn_delete_current = ttk.Button(
+            preview_actions, text="Delete", style="SmallDanger.TButton",
+            state="disabled", command=self.delete_current,
+        )
+        self.btn_delete_current.pack(side="right", padx=(6, 0))
 
         ttk.Separator(side, orient="horizontal").pack(fill="x", pady=12)
 
@@ -430,6 +444,11 @@ class GoProApp:
             state="disabled", command=self.start_transfer,
         )
         self.btn_download.pack(side="right", padx=6)
+        self.btn_delete_selected = ttk.Button(
+            footer, text="Delete selected", style="Danger.TButton",
+            state="disabled", command=self.delete_selected,
+        )
+        self.btn_delete_selected.pack(side="right")
 
         self.log_view = tk.Text(
             self.root, height=7, bg="#141417", fg=FG_DIM, insertbackground=FG,
@@ -484,12 +503,20 @@ class GoProApp:
         state = "disabled" if busy else "normal"
         for btn in (self.btn_connect, self.btn_already, self.btn_refresh):
             btn.configure(state=state)
+        has_files = bool(self.files)
         self.btn_download.configure(
-            state="disabled" if busy or not self.files else "normal"
+            state="disabled" if busy or not has_files else "normal"
+        )
+        self.btn_delete_selected.configure(
+            state="disabled" if busy or not has_files else "normal"
+        )
+        has_current = getattr(self, "current", None) is not None
+        self.btn_delete_current.configure(
+            state="disabled" if busy or not has_current else "normal"
         )
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if not busy:
-            self.btn_refresh.configure(state="normal" if self.files else "disabled")
+            self.btn_refresh.configure(state="normal" if has_files else "disabled")
 
     def _set_progress(self, fraction: float, text: str = "") -> None:
         self.progress["value"] = max(0.0, min(1.0, fraction)) * 100
@@ -681,6 +708,11 @@ class GoProApp:
         self._detail_generation += 1
         gen = self._grid_generation
 
+        current = getattr(self, "current", None)
+        visible_paths = {f["path"] for f in visible}
+        if current is not None and current.get("path") not in visible_paths:
+            self._clear_details()
+
         for card in self.cards:
             card.destroy()
         self.cards.clear()
@@ -699,6 +731,15 @@ class GoProApp:
 
         self._relayout_grid()
         self.update_selection_summary()
+
+    def _clear_details(self) -> None:
+        self.current = None
+        self.detail_photo = None
+        self.detail_thumb.configure(text="Select a file", image="")
+        self.detail_name.configure(text="")
+        self.detail_meta.configure(text="")
+        self.btn_preview.configure(state="disabled")
+        self.btn_delete_current.configure(state="disabled")
 
     def _wait_for_thumb_slot(
         self, grid_gen: int, detail_gen: int | None = None
@@ -777,6 +818,9 @@ class GoProApp:
         self.detail_meta.configure(text="   ".join(meta))
         self.btn_preview.configure(
             state="normal" if file_info["kind"] == "video" else "disabled"
+        )
+        self.btn_delete_current.configure(
+            state="disabled" if self._busy else "normal"
         )
 
         # Show the grid thumbnail straight away so the pane never sits empty,
@@ -1043,12 +1087,16 @@ class GoProApp:
                 for f, _ in done:
                     if self._cancel.is_set():
                         break
-                    targets = [f] + core.sibling_files(f, all_files)
-                    if all(core.delete_file(t) for t in targets):
+                    primary_ok, full_ok = core.delete_file_with_siblings(f, all_files)
+                    if primary_ok and full_ok:
                         log.info("Deleted %s from the camera", f["name"])
+                    elif primary_ok:
+                        log.warning(
+                            "Deleted %s from the camera, but could not remove all sidecar files",
+                            f["name"],
+                        )
                     else:
-                        log.warning("Could not fully delete %s from the camera",
-                                    f["name"])
+                        log.warning("Could not delete %s from the camera", f["name"])
 
             # 3. Transcode
             if opts["transcode"] and not self._cancel.is_set():
@@ -1108,6 +1156,103 @@ class GoProApp:
                 self._thumbs_allowed.set()
                 self._post(self._set_busy, False)
 
+    # -- delete without copying -------------------------------------------
+
+    def delete_selected(self) -> None:
+        if self._busy:
+            return
+        chosen = self.selected_files()
+        if not chosen:
+            messagebox.showinfo(
+                "Nothing selected",
+                "Tick at least one file to delete from the camera.",
+            )
+            return
+        self.delete_from_camera(chosen)
+
+    def delete_current(self) -> None:
+        if self._busy:
+            return
+        current = getattr(self, "current", None)
+        if current is None:
+            return
+        self.delete_from_camera([current])
+
+    def delete_from_camera(self, chosen: list[dict]) -> None:
+        """Permanently remove files from the camera without downloading them."""
+        if self._busy or not chosen:
+            return
+        if not messagebox.askyesno(
+            "Delete from camera without copying?",
+            format_delete_confirmation(chosen),
+            icon="warning",
+            default="no",
+        ):
+            return
+
+        self._cancel.clear()
+        self._thumbs_allowed.clear()
+        self._set_busy(True)
+        all_files = list(self.files)
+        self._run_worker(self._delete_worker, list(chosen), all_files)
+
+    def _delete_worker(self, chosen: list[dict], all_files: list[dict]) -> None:
+        deleted = 0
+        failed: list[str] = []
+        total = len(chosen)
+        self._keepalive.start()
+
+        try:
+            for index, f in enumerate(chosen):
+                if self._cancel.is_set():
+                    break
+                label = f"Deleting {index + 1}/{total}  {f['name']}"
+                self._post(self._set_progress, index / total, label)
+
+                primary_ok, full_ok = core.delete_file_with_siblings(f, all_files)
+                if primary_ok:
+                    deleted += 1
+                    if full_ok:
+                        log.info("Deleted %s from the camera (without copying)", f["name"])
+                    else:
+                        log.warning(
+                            "Deleted %s from the camera, but could not remove all sidecar files",
+                            f["name"],
+                        )
+                else:
+                    failed.append(f["name"])
+                    log.warning("Could not delete %s from the camera", f["name"])
+
+                self._post(self._set_progress, (index + 1) / total, label)
+
+            if self._cancel.is_set():
+                log.warning(
+                    "Stopped. Deleted %d of %d file(s) before cancelling.",
+                    deleted, total,
+                )
+                self._post(self._set_progress, 0, "Stopped")
+            elif failed:
+                log.warning(
+                    "Deleted %d file(s); failed to delete: %s",
+                    deleted, ", ".join(failed),
+                )
+                self._post(self._set_progress, 1.0, f"Done ({len(failed)} failed)")
+            else:
+                log.info("Deleted %d file(s) from the camera.", deleted)
+                self._post(self._set_progress, 1.0, "Done")
+        except Exception as e:
+            log.exception("Delete failed: %s", e)
+            self._post(self._set_progress, 0, "Failed")
+        finally:
+            if deleted > 0 and not self._closing.is_set():
+                try:
+                    self._load_media()
+                finally:
+                    self._post(self._thumbs_allowed.set)
+            else:
+                self._thumbs_allowed.set()
+                self._post(self._set_busy, False)
+
     def cancel(self) -> None:
         self._cancel.set()
         self.progress_text.set("Stopping...")
@@ -1116,7 +1261,7 @@ class GoProApp:
 
     def on_close(self) -> None:
         if self._busy and not messagebox.askyesno(
-            "Still working", "A transfer is running. Quit anyway?"
+            "Still working", "An operation is running. Quit anyway?"
         ):
             return
         self._closing.set()
@@ -1129,6 +1274,25 @@ class GoProApp:
         self._keepalive.stop(wait=False)
         self._thumb_pool.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
+
+
+def format_delete_confirmation(chosen: list[dict], max_listed: int = 8) -> str:
+    """Build a clear confirmation prompt before deleting files without copying."""
+    total_size = core.human_size(sum(int(f.get("size") or 0) for f in chosen))
+    if len(chosen) == 1:
+        name = chosen[0]["name"]
+        return (
+            f"Permanently delete {name} ({total_size}) from the camera "
+            "WITHOUT copying it?\n\nThis cannot be undone."
+        )
+    shown = [f["name"] for f in chosen[:max_listed]]
+    if len(chosen) > max_listed:
+        shown.append(f"... and {len(chosen) - max_listed} more")
+    names_block = "\n".join(shown)
+    return (
+        f"Permanently delete {len(chosen)} file(s) ({total_size}) from the "
+        f"camera WITHOUT copying them?\n\n{names_block}\n\nThis cannot be undone."
+    )
 
 
 def main() -> None:

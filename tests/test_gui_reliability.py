@@ -286,6 +286,95 @@ class GuiReliabilityTests(unittest.TestCase):
         self.assertTrue(app._thumbs_allowed.is_set())
         self.assertTrue(app.root.destroyed)
 
+    def test_format_delete_confirmation_single_and_many(self):
+        one = gui.format_delete_confirmation([{"name": "GX010001.MP4", "size": 2 * 1024 * 1024}])
+        self.assertIn("GX010001.MP4", one)
+        self.assertIn("2.0 MB", one)
+        self.assertIn("WITHOUT copying", one)
+
+        many = gui.format_delete_confirmation(
+            [{"name": f"GX0100{i:02d}.MP4", "size": 1024} for i in range(10)],
+            max_listed=3,
+        )
+        self.assertIn("10 file(s)", many)
+        self.assertIn("GX010000.MP4", many)
+        self.assertIn("... and 7 more", many)
+
+    def test_delete_from_camera_aborts_when_confirmation_declined(self):
+        app = _make_bare_app()
+        clip = {"name": "GX010001.MP4", "directory": "100GOPRO", "size": 100, "kind": "video"}
+        with (
+            mock.patch.object(gui.messagebox, "askyesno", return_value=False) as ask,
+            mock.patch.object(app, "_run_worker") as run_worker,
+        ):
+            app.delete_from_camera([clip])
+
+        ask.assert_called_once()
+        self.assertEqual(ask.call_args.kwargs.get("default"), "no")
+        self.assertEqual(ask.call_args.kwargs.get("icon"), "warning")
+        run_worker.assert_not_called()
+        self.assertFalse(app._busy)
+
+    def test_delete_worker_deletes_with_siblings_without_downloading_and_refreshes(self):
+        app = _make_bare_app()
+        app._thumbs_allowed.clear()
+        clip1 = {"name": "GX010001.MP4", "directory": "100GOPRO", "size": 100, "kind": "video"}
+        lrv1 = {"name": "GL010001.LRV", "directory": "100GOPRO", "size": 10, "kind": "proxy"}
+        clip2 = {"name": "GX010002.MP4", "directory": "100GOPRO", "size": 100, "kind": "video"}
+        all_files = [clip1, lrv1, clip2]
+        deleted = []
+        load_called_while_paused = []
+
+        def fake_delete(f):
+            deleted.append(f["name"])
+            return f["name"] != "GX010002.MP4"
+
+        def fake_load_media():
+            load_called_while_paused.append(not app._thumbs_allowed.is_set())
+            app._post(app._set_busy, False)
+
+        app._load_media = fake_load_media
+
+        with (
+            mock.patch.object(core, "download_file") as dl_mock,
+            mock.patch.object(core, "delete_file", side_effect=fake_delete),
+        ):
+            app._delete_worker([clip1, clip2], all_files)
+
+        dl_mock.assert_not_called()
+        self.assertEqual(deleted, ["GX010001.MP4", "GL010001.LRV", "GX010002.MP4"])
+        self.assertEqual(load_called_while_paused, [True])
+
+        posted = _drain_ui_queue(app)
+        self.assertFalse(app._thumbs_allowed.is_set())
+        for fn, args in posted:
+            if fn == app._thumbs_allowed.set:
+                fn(*args)
+        self.assertTrue(app._thumbs_allowed.is_set())
+
+    def test_delete_worker_honors_cancel_and_skips_refresh_when_nothing_deleted(self):
+        app = _make_bare_app()
+        app._thumbs_allowed.clear()
+        app._cancel.set()
+        clip = {"name": "GX010001.MP4", "directory": "100GOPRO", "size": 100, "kind": "video"}
+        app._load_media = mock.MagicMock()
+
+        with mock.patch.object(core, "delete_file") as del_mock:
+            app._delete_worker([clip], [clip])
+
+        del_mock.assert_not_called()
+        app._load_media.assert_not_called()
+        self.assertTrue(app._thumbs_allowed.is_set())
+
+    def test_delete_current_delegates_current_file(self):
+        app = _make_bare_app()
+        clip = {"name": "GX010009.MP4", "directory": "100GOPRO", "size": 500, "kind": "video"}
+        app.current = clip
+        with mock.patch.object(app, "delete_from_camera") as delete_fn:
+            app.delete_current()
+        delete_fn.assert_called_once_with([clip])
+
 
 if __name__ == "__main__":
     unittest.main()
+
